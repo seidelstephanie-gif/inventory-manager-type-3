@@ -1,0 +1,295 @@
+####Notes on Format
+
+####date → Must be YYYY-MM-DD.
+
+####workers → Total workforce size on that day.
+
+####hardhats_used → How many hardhats were actually used.
+
+####hearing_used → How many hearing protection devices were used.
+
+###############You can have months or even years of data in this format — the more data, the better Prophet + River perform.
+
+
+#pgsql
+
+inventory_forecast/
+│
+├── app.py
+├── requirements.txt
+├── Dockerfile
+└── templates/
+    └── index.html
+
+#app.py
+
+from flask import Flask, render_template, request, jsonify, send_file
+import pandas as pd
+from fbprophet import Prophet
+from river import linear_model, preprocessing, compose, optim, metrics
+from datetime import datetime, timedelta
+import io
+
+app = Flask(__name__)
+
+# --- Global Data ---
+historical_df = pd.DataFrame(columns=["date", "workers", "hardhats_used", "hearing_used"])
+
+# Online model (River)
+online_model = compose.Pipeline(
+    preprocessing.StandardScaler() |
+    linear_model.LinearRegression(optimizer=optim.SGD(0.01))
+)
+metric = metrics.MAE()
+
+# --- Update Online Model ---
+def update_online_model(date, workers, usage, category="hardhats"):
+    global online_model, metric
+    features = {
+        "workers": workers,
+        "category": category,
+        "day_of_week": date.weekday(),
+        "month": date.month,
+    }
+    y_pred = online_model.predict_one(features) or 0.0
+    online_model.learn_one(features, usage)
+    metric.update(usage, y_pred)
+    return y_pred
+
+# --- Hybrid Forecast ---
+def hybrid_forecast(workers=665, days=30, buffer=0.50, category="hardhats", new_workers=0, new_percent=0):
+    global historical_df, online_model
+
+    # Adjust worker count
+    if new_percent > 0:
+        adjusted_workers = int(workers * (1 + new_percent / 100))
+    else:
+        adjusted_workers = workers + new_workers
+
+    today = datetime.now().date()
+
+    # Train Prophet on historical PPE usage
+    if category == "hardhats":
+        usage_col = "hardhats_used"
+    else:
+        usage_col = "hearing_used"
+
+    if historical_df.empty or usage_col not in historical_df.columns:
+        return []
+
+    df = historical_df[["date", usage_col, "workers"]].dropna()
+    df = df.rename(columns={"date": "ds", usage_col: "y"})
+    model = Prophet(interval_width=0.95)
+    model.fit(df[["ds", "y"]])
+
+    # Prophet forecast
+    future = model.make_future_dataframe(periods=days)
+    forecast = model.predict(future)
+
+    out = []
+    for _, row in forecast.iterrows():
+        d = row["ds"].date()
+        if d > today:
+            prophet_pred = row["yhat"]
+
+            # Online correction
+            features = {
+                "workers": adjusted_workers,
+                "category": category,
+                "day_of_week": d.weekday(),
+                "month": d.month,
+            }
+            online_pred = online_model.predict_one(features) or prophet_pred
+
+            # Hybrid adjustment
+            hybrid_pred = prophet_pred + (online_pred - prophet_pred)
+            adjusted_total = hybrid_pred * (1 + buffer)
+
+            out.append({
+                "date": d.isoformat(),
+                "category": category,
+                "prophet_pred": round(prophet_pred, 2),
+                "online_pred": round(online_pred, 2),
+                "hybrid_pred": round(adjusted_total, 2),
+                "workers": adjusted_workers
+            })
+    return out
+
+# --- Routes ---
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+@app.route("/upload", methods=["POST"])
+def upload():
+    global historical_df
+    file = request.files["file"]
+    df = pd.read_csv(file, parse_dates=["date"])
+
+    # Update both storage and online model
+    for _, row in df.iterrows():
+        update_online_model(row["date"], row["workers"], row["hardhats_used"], "hardhats")
+        update_online_model(row["date"], row["workers"], row["hearing_used"], "hearing")
+
+    historical_df = pd.concat([historical_df, df], ignore_index=True)
+    return "Upload successful!"
+
+@app.route("/forecast")
+def forecast():
+    workers = int(request.args.get("workers", 665))
+    category = request.args.get("category", "hardhats")
+    days = int(request.args.get("days", 30))
+    new_workers = int(request.args.get("new_workers", 0))
+    new_percent = float(request.args.get("new_percent", 0))
+
+    forecast_data = hybrid_forecast(
+        workers=workers,
+        days=days,
+        buffer=0.50,
+        category=category,
+        new_workers=new_workers,
+        new_percent=new_percent
+    )
+    return jsonify(forecast_data)
+
+@app.route("/download")
+def download():
+    workers = int(request.args.get("workers", 665))
+    category = request.args.get("category", "hardhats")
+    days = int(request.args.get("days", 30))
+    new_workers = int(request.args.get("new_workers", 0))
+    new_percent = float(request.args.get("new_percent", 0))
+
+    forecast_data = hybrid_forecast(
+        workers=workers,
+        days=days,
+        buffer=0.50,
+        category=category,
+        new_workers=new_workers,
+        new_percent=new_percent
+    )
+    df = pd.DataFrame(forecast_data)
+
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
+        df.to_excel(writer, index=False, sheet_name="Forecast")
+    output.seek(0)
+    return send_file(output, as_attachment=True, download_name=f"{category}_forecast.xlsx", mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+if __name__ == "__main__":
+    app.run(debug=True, host="0.0.0.0")
+
+
+
+#templates/index.html
+
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>PPE Inventory Forecast</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+  <h2>PPE Inventory Forecast (Hybrid Model)</h2>
+
+  <form id="uploadForm" enctype="multipart/form-data" method="post">
+    <input type="file" name="file">
+    <button type="submit">Upload CSV</button>
+  </form>
+
+  <label>Base Workers: <input type="number" id="workers" value="665"></label>
+  <label>New Workers: <input type="number" id="new_workers" value="0"></label>
+  <label>New %: <input type="number" id="new_percent" value="0"></label>
+  <label>Category:
+    <select id="category">
+      <option value="hardhats">Hardhats</option>
+      <option value="hearing">Hearing Protection</option>
+    </select>
+  </label>
+  <button onclick="getForecast()">Get Forecast</button>
+  <button onclick="downloadForecast()">Download Excel</button>
+
+  <canvas id="forecastChart" width="800" height="400"></canvas>
+
+  <script>
+    let chart;
+
+    document.getElementById("uploadForm").onsubmit = async (e) => {
+      e.preventDefault();
+      let formData = new FormData(e.target);
+      await fetch("/upload", { method: "POST", body: formData });
+      alert("Upload successful!");
+    };
+
+    async function getForecast() {
+      const workers = document.getElementById("workers").value;
+      const new_workers = document.getElementById("new_workers").value;
+      const new_percent = document.getElementById("new_percent").value;
+      const category = document.getElementById("category").value;
+
+      const res = await fetch(`/forecast?workers=${workers}&new_workers=${new_workers}&new_percent=${new_percent}&category=${category}`);
+      const data = await res.json();
+
+      const labels = data.map(d => d.date);
+      const prophet = data.map(d => d.prophet_pred);
+      const online = data.map(d => d.online_pred);
+      const hybrid = data.map(d => d.hybrid_pred);
+
+      if (chart) chart.destroy();
+      const ctx = document.getElementById("forecastChart").getContext("2d");
+      chart = new Chart(ctx, {
+        type: "line",
+        data: {
+          labels: labels,
+          datasets: [
+            { label: "Prophet", data: prophet, borderColor: "blue", fill: false },
+            { label: "Online", data: online, borderColor: "orange", fill: false },
+            { label: "Hybrid", data: hybrid, borderColor: "green", fill: false, borderWidth: 3 }
+          ]
+        }
+      });
+    }
+
+    async function downloadForecast() {
+      const workers = document.getElementById("workers").value;
+      const new_workers = document.getElementById("new_workers").value;
+      const new_percent = document.getElementById("new_percent").value;
+      const category = document.getElementById("category").value;
+
+      window.location.href = `/download?workers=${workers}&new_workers=${new_workers}&new_percent=${new_percent}&category=${category}`;
+    }
+  </script>
+</body>
+</html>
+
+
+#requirements.txt
+
+flask
+pandas
+fbprophet
+river
+xlsxwriter
+
+
+#dockerfile
+
+FROM python:3.10-slim
+
+WORKDIR /app
+
+COPY requirements.txt requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+EXPOSE 5000
+CMD ["python", "app.py"]
+
+
+#deployment
+
+docker build -t inventory-forecast .
+docker run -p 5000:5000 inventory-forecast
